@@ -7,6 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -174,4 +175,84 @@ var _ = Describe("InfraCluster", func() {
 		Expect(namespace).To(Equal("minastirith"))
 	})
 
+	Context("RestConfigHardening", func() {
+		It("should drop the AuthProvider from the configurations", func() {
+			customKubeconfig := []byte(`apiVersion: v1
+clusters:
+- cluster:
+    insecure-skip-tls-verify: false
+    server: https://gondor.com
+  name: gondor
+contexts:
+- context:
+    cluster: gondor
+    namespace: minastirith
+    user: aragorn
+  name: gondor
+current-context: gondor
+kind: Config
+preferences: {}
+users:
+- name: aragorn
+  user:
+    auth-provider:
+      config:
+        client-id: fake
+        client-secret: fake
+      name: fake
+`)
+
+			By("sanity: check that the AuthProvider is in the configurations")
+			clientConfig, err := clientcmd.NewClientConfigFromBytes(customKubeconfig)
+			Expect(err).NotTo(HaveOccurred())
+
+			restConfig, err := clientConfig.ClientConfig()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(restConfig).NotTo(BeNil())
+			Expect(restConfig.AuthProvider).NotTo(BeNil())
+
+			By("now check it was gone")
+			RestConfigHardening(restConfig)
+			Expect(restConfig.AuthProvider).To(BeNil())
+		})
+
+		It("should drop the ExecProvider from the configurations", func() {
+			customKubeconfig := []byte(`apiVersion: v1
+clusters:
+- cluster:
+    insecure-skip-tls-verify: false
+    server: https://gondor.com
+  name: gondor
+contexts:
+- context:
+    cluster: gondor
+    namespace: minastirith
+    user: aragorn
+  name: gondor
+current-context: gondor
+kind: Config
+preferences: {}
+users:
+- name: aragorn
+  user:
+    exec:
+      apiVersion: v1
+      command: 'ls -la /'
+      interactiveMode: IfAvailable
+`)
+			By("sanity: check that the ExecProvider is in the configurations")
+			clientConfig, err := clientcmd.NewClientConfigFromBytes(customKubeconfig)
+			Expect(err).NotTo(HaveOccurred())
+
+			restConfig, err := clientConfig.ClientConfig()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(restConfig).NotTo(BeNil())
+			Expect(restConfig.ExecProvider).NotTo(BeNil())
+			Expect(restConfig.ExecProvider.Command).To(Equal("ls -la /"))
+
+			By("now check it was gone")
+			RestConfigHardening(restConfig)
+			Expect(restConfig.ExecProvider).To(BeNil())
+		})
+	})
 })

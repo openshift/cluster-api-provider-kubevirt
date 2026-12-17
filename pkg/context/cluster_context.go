@@ -43,6 +43,8 @@ func (c *ClusterContext) String() string {
 
 // PatchKubevirtCluster patches the KubevirtCluster object and status.
 func (c *ClusterContext) PatchKubevirtCluster(patchHelper *patch.Helper) error {
+	ensureNonEmptyConditionMessages(c.KubevirtCluster)
+
 	// Always update the readyCondition by summarizing the state of other conditions.
 	// A step counter is added to represent progress during the provisioning process (instead we are hiding it during the deletion process).
 	conditions.SetSummary(c.KubevirtCluster,
@@ -51,6 +53,8 @@ func (c *ClusterContext) PatchKubevirtCluster(patchHelper *patch.Helper) error {
 		),
 		conditions.WithStepCounterIf(c.KubevirtCluster.DeletionTimestamp.IsZero()),
 	)
+
+	ensureNonEmptyConditionMessages(c.KubevirtCluster)
 
 	// Patch the object, ignoring conflicts on the conditions owned by this controller.
 	return patchHelper.Patch(

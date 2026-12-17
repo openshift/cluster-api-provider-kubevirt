@@ -59,6 +59,8 @@ func (c *MachineContext) String() string {
 
 // PatchKubevirtMachine patches the KubevirtMachine object and status.
 func (c *MachineContext) PatchKubevirtMachine(patchHelper *patch.Helper) error {
+	ensureNonEmptyConditionMessages(c.KubevirtMachine)
+
 	// Always update the readyCondition by summarizing the state of other conditions.
 	// A step counter is added to represent progress during the provisioning process (instead we are hiding the step counter during the deletion process).
 	conditions.SetSummary(c.KubevirtMachine,
@@ -67,6 +69,8 @@ func (c *MachineContext) PatchKubevirtMachine(patchHelper *patch.Helper) error {
 			infrav1.BootstrapExecSucceededCondition,
 		),
 	)
+
+	ensureNonEmptyConditionMessages(c.KubevirtMachine)
 
 	// Patch the object, ignoring conflicts on the conditions owned by this controller.
 	return patchHelper.Patch(
@@ -78,6 +82,31 @@ func (c *MachineContext) PatchKubevirtMachine(patchHelper *patch.Helper) error {
 			infrav1.BootstrapExecSucceededCondition,
 		}},
 	)
+}
+
+// conditionAccessor is implemented by the API types that expose status conditions.
+type conditionAccessor interface {
+	GetConditions() clusterv1.Conditions
+	SetConditions(clusterv1.Conditions)
+}
+
+// ensureNonEmptyConditionMessages guarantees that every condition carries a non-empty
+// reason and message. reason and message are omitempty on the v1beta1 condition type,
+// so empty values are dropped from the serialized object, while some installed
+// KubevirtMachine and KubevirtCluster CRD schemas declare both fields as required.
+// Without this, the API server rejects the whole status patch.
+func ensureNonEmptyConditionMessages(obj conditionAccessor) {
+	conditionsList := obj.GetConditions()
+	for i := range conditionsList {
+		condition := &conditionsList[i]
+		if condition.Reason == "" {
+			condition.Reason = "NoReason"
+		}
+		if condition.Message == "" {
+			condition.Message = condition.Reason
+		}
+	}
+	obj.SetConditions(conditionsList)
 }
 
 func (c *MachineContext) HasInjectedCapkSSHKeys(sshPublicKey []byte) bool {

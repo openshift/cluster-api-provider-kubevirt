@@ -171,7 +171,7 @@ func (r *KubevirtMachineReconciler) Reconcile(goctx gocontext.Context, req ctrl.
 	// Check if the infrastructure is ready, otherwise return and wait for the cluster object to be updated
 	if !cluster.Status.InfrastructureReady {
 		log.Info("Waiting for KubevirtCluster Controller to create cluster infrastructure")
-		conditions.MarkFalse(kubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForClusterInfrastructureReason, clusterv1.ConditionSeverityInfo, "")
+		conditions.MarkFalse(kubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForClusterInfrastructureReason, clusterv1.ConditionSeverityInfo, "Waiting for the cluster infrastructure to become ready")
 		return ctrl.Result{}, nil
 	}
 
@@ -193,12 +193,12 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 	if ctx.Machine.Spec.Bootstrap.DataSecretName == nil {
 		if !capiv1beta1.IsControlPlaneMachine(ctx.Machine) && !conditions.IsTrue(ctx.Cluster, clusterv1.ControlPlaneInitializedCondition) {
 			ctx.Logger.Info("Waiting for the control plane to be initialized...")
-			conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, clusterv1.WaitingForControlPlaneAvailableReason, clusterv1.ConditionSeverityInfo, "")
+			conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, clusterv1.WaitingForControlPlaneAvailableReason, clusterv1.ConditionSeverityInfo, "Waiting for the control plane to become available")
 			return ctrl.Result{}, nil
 		}
 
 		ctx.Logger.Info("Waiting for Machine.Spec.Bootstrap.DataSecretName...")
-		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForBootstrapDataReason, clusterv1.ConditionSeverityInfo, "")
+		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForBootstrapDataReason, clusterv1.ConditionSeverityInfo, "Waiting for bootstrap data to become available")
 		return ctrl.Result{}, nil
 	}
 
@@ -243,7 +243,7 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 	}
 
 	if err := r.reconcileKubevirtBootstrapSecret(ctx, infraClusterClient, vmNamespace, clusterNodeSshKeys); err != nil {
-		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForBootstrapDataReason, clusterv1.ConditionSeverityInfo, "")
+		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, infrav1.WaitingForBootstrapDataReason, clusterv1.ConditionSeverityInfo, "Failed to fetch bootstrap data: %v", err)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, errors.Wrap(err, "failed to fetch kubevirt bootstrap secret")
 	}
 
@@ -280,7 +280,12 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 	// Checks to see if a VM's active VMI is ready or not
 	if externalMachine.IsReady() {
 		// Mark VMProvisionedCondition to indicate that the VM has successfully started
-		conditions.MarkTrue(ctx.KubevirtMachine, infrav1.VMProvisionedCondition)
+		conditions.Set(ctx.KubevirtMachine, &clusterv1.Condition{
+			Type:    infrav1.VMProvisionedCondition,
+			Status:  corev1.ConditionTrue,
+			Reason:  "VMProvisioned",
+			Message: "Virtual machine is provisioned and running",
+		})
 	} else {
 		reason, message := externalMachine.GetVMNotReadyReason()
 		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, reason, clusterv1.ConditionSeverityInfo, "%s", message)
@@ -324,7 +329,12 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		// Update the condition BootstrapExecSucceededCondition
-		conditions.MarkTrue(ctx.KubevirtMachine, infrav1.BootstrapExecSucceededCondition)
+		conditions.Set(ctx.KubevirtMachine, &clusterv1.Condition{
+			Type:    infrav1.BootstrapExecSucceededCondition,
+			Status:  corev1.ConditionTrue,
+			Reason:  "BootstrapExecSucceeded",
+			Message: "Virtual machine bootstrap succeeded",
+		})
 		ctx.Logger.Info("Underlying VM has boostrapped.")
 	}
 
@@ -384,7 +394,12 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 	}
 	if liveMigratable {
 		// Mark VMLiveMigratableCondition to indicate whether the VM can be live migrated or not
-		conditions.MarkTrue(ctx.KubevirtMachine, infrav1.VMLiveMigratableCondition)
+		conditions.Set(ctx.KubevirtMachine, &clusterv1.Condition{
+			Type:    infrav1.VMLiveMigratableCondition,
+			Status:  corev1.ConditionTrue,
+			Reason:  "VMLiveMigratable",
+			Message: "Virtual machine is live migratable",
+		})
 	} else {
 		conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMLiveMigratableCondition, reason, clusterv1.ConditionSeverityInfo,
 			"%s is not a live migratable machine: %s", ctx.KubevirtMachine.Name, message)
@@ -497,7 +512,7 @@ func (r *KubevirtMachineReconciler) reconcileDelete(ctx *context.MachineContext)
 
 	// Set the VMProvisionedCondition reporting delete is started, and attempt to issue a patch in
 	// order to make this visible to the users.
-	conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, clusterv1.DeletingReason, clusterv1.ConditionSeverityInfo, "")
+	conditions.MarkFalse(ctx.KubevirtMachine, infrav1.VMProvisionedCondition, clusterv1.DeletingReason, clusterv1.ConditionSeverityInfo, "KubevirtMachine deletion has started")
 	if err := ctx.PatchKubevirtMachine(patchHelper); err != nil {
 		if err = utilerrors.FilterOut(err, apierrors.IsNotFound); err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "failed to patch KubevirtMachine")

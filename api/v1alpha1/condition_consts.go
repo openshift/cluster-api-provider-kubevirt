@@ -32,6 +32,16 @@ const (
 	// script to be ready before starting to create the VM that provides the KubevirtMachine infrastructure.
 	WaitingForBootstrapDataReason = "WaitingForBootstrapData"
 
+	// WaitingForNetworkDataReason documents a KubevirtMachine waiting for its cloud-init network
+	// data to become readable, for example because the referenced secret does not exist yet.
+	WaitingForNetworkDataReason = "WaitingForNetworkData"
+
+	// InvalidNetworkDataReason documents a KubevirtMachine whose cloud-init network data can be
+	// read and is unusable: the referenced secret has no network data key, the value is empty, or
+	// the document is not well formed for the selected data source. The machine is not provisioned
+	// until the network data is corrected.
+	InvalidNetworkDataReason = "InvalidNetworkData"
+
 	// WaitingForControlPlaneAvailableReason documents a KubevirtMachine waiting for the control plane
 	// to be initialized before proceeding with provisioning.
 	WaitingForControlPlaneAvailableReason = "WaitingForControlPlaneAvailable"
@@ -71,4 +81,19 @@ const (
 	// an error while provisioning the service that provides the cluster load balancer; those kind of
 	// errors are usually transient and failed provisioning are automatically re-tried by the controller.
 	LoadBalancerProvisioningFailedReason = "LoadBalancerProvisioningFailed"
+)
+
+// Conditions and condition Reasons for the KubevirtRemediation object
+
+const (
+	// RemediationSkippedCondition is True while the Machine has the
+	// cluster.x-k8s.io/skip-remediation annotation. Its last transition tells
+	// when the annotation was removed.
+	RemediationSkippedCondition = "RemediationSkipped"
+
+	// RemediationSkippedReason documents a Machine with the skip-remediation annotation.
+	RemediationSkippedReason = "RemediationSkipped"
+
+	// RemediationNotSkippedReason documents a Machine whose skip-remediation annotation was removed.
+	RemediationNotSkippedReason = "RemediationNotSkipped"
 )

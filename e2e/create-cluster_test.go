@@ -176,7 +176,7 @@ var _ = Describe("CreateCluster", func() {
 			lbIP = updatedLB.Spec.ClusterIP
 		}, 30*time.Second, 5*time.Second).Should(Succeed(), "lb should have provided an ip")
 
-		By("Setting ready=true on kvcluster object")
+		By("Setting ready and provisioned on kvcluster object")
 		kvCluster := &infrav1.KubevirtCluster{}
 		key := client.ObjectKey{Namespace: namespace, Name: clusterName}
 		Expect(k8sclient.Get(ctx, key, kvCluster)).To(Succeed())
@@ -192,17 +192,23 @@ var _ = Describe("CreateCluster", func() {
 			Status: metav1.ConditionTrue,
 			Reason: "LoadBalancerAvailable",
 		})
+		provisioned := true
 		kvCluster.Status.Ready = true
+		kvCluster.Status.Initialization = &infrav1.KubevirtClusterInitializationStatus{
+			Provisioned: &provisioned,
+		}
 
 		Expect(k8sclient.Status().Update(ctx, kvCluster)).To(Succeed())
 
 		Eventually(func(g Gomega, ctx context.Context) bool {
 			g.Expect(k8sclient.Get(ctx, key, kvCluster)).To(Succeed())
-			return kvCluster.Status.Ready
+			return kvCluster.Status.Ready &&
+				kvCluster.Status.Initialization != nil &&
+				*kvCluster.Status.Initialization.Provisioned
 		}).WithContext(ctx).
 			WithTimeout(5*time.Minute).
 			WithPolling(10*time.Second).
-			Should(BeTrueBecause("kvCluster.Status.Ready should be true"), printObjFunc(kvCluster))
+			Should(BeTrueBecause("kvCluster should report ready and provisioned"), printObjFunc(kvCluster))
 	}
 
 	waitForMachineReadiness := func(ctx context.Context, numExpectedReady int, numExpectedNotReady int) {
@@ -450,6 +456,55 @@ var _ = Describe("CreateCluster", func() {
 			Should(Succeed(), printObjFunc(obj))
 	}
 
+	// createExternalInfraSecret simulates external infrastructure: the
+	// kubeconfig points to the same cluster, which is okay for the sake of
+	// the tests.
+	createExternalInfraSecret := func(ctx context.Context) {
+		GinkgoHelper()
+
+		kubeconfig, err := os.ReadFile(os.Getenv("KUBECONFIG"))
+		Expect(err).ToNot(HaveOccurred())
+		// replace api server url with default server value, so it's routable from CAPK pod
+		kubeconfigStr := string(kubeconfig)
+		m := regexp.MustCompile("(?m:(.*?server:).*$)")
+		kubeconfigStr = m.ReplaceAllString(kubeconfigStr, "${1} https://kubernetes.default")
+		externalInfraSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      externalSecretName,
+				Namespace: externalSecretNamespace,
+			},
+			Data: map[string][]byte{
+				"namespace":  []byte(namespace),
+				"kubeconfig": []byte(kubeconfigStr),
+			},
+		}
+		Expect(k8sclient.Create(ctx, externalInfraSecret)).To(Succeed())
+	}
+
+	createClusterFromTemplate := func(template string, mutators ...func([]byte) []byte) {
+		GinkgoHelper()
+
+		By("generating cluster manifests from " + template)
+		cmd := exec.Command(ClusterctlPath, "generate", "cluster", "kvcluster",
+			"--target-namespace", namespace,
+			"--kubernetes-version", os.Getenv("TENANT_CLUSTER_KUBERNETES_VERSION"),
+			"--control-plane-machine-count=1",
+			"--worker-machine-count=1",
+			"--from", template)
+		stdout, stderr := RunCmd(cmd)
+		if len(stderr) > 0 {
+			GinkgoLogr.Info("Warning", "clusterctl's stderr", string(stderr))
+		}
+		for _, mutate := range mutators {
+			stdout = mutate(stdout)
+		}
+		Expect(os.WriteFile(manifestsFile, stdout, 0644)).To(Succeed())
+
+		By("posting cluster manifests")
+		cmd = exec.Command(KubectlPath, "apply", "-f", manifestsFile)
+		RunCmd(cmd)
+	}
+
 	postDefaultMHC := func(ctx context.Context, clusterName string) {
 		maxUnhealthy := intstr.FromString("100%")
 		nodeStartupTimeout := int32(600)
@@ -492,46 +547,274 @@ var _ = Describe("CreateCluster", func() {
 		Expect(k8sclient.Create(ctx, mhc)).To(Succeed())
 	}
 
-	It("creates a simple cluster with ephemeral VMs", Label("ephemeralVMs"), func(ctx context.Context) {
-		By("generating cluster manifests from example template")
-		cmd := exec.Command(ClusterctlPath, "generate", "cluster", "kvcluster",
-			"--target-namespace", namespace,
-			"--kubernetes-version", os.Getenv("TENANT_CLUSTER_KUBERNETES_VERSION"),
-			"--control-plane-machine-count=1",
-			"--worker-machine-count=1",
-			"--from", "templates/cluster-template.yaml")
-		stdout, stderr := RunCmd(cmd)
-		if len(stderr) > 0 {
-			GinkgoLogr.Info("Warning", "clusterctl's stderr", string(stderr))
+	validationVMTemplate := func() infrav1.VirtualMachineTemplateSpec {
+		return infrav1.VirtualMachineTemplateSpec{
+			Spec: kubevirtv1.VirtualMachineSpec{
+				Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{},
+			},
+		}
+	}
+
+	It("rejects invalid cloud-init network data configuration", Label("apiValidation"), func(ctx context.Context) {
+		machine := &infrav1.KubevirtMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: "cloud-init-validation", Namespace: namespace},
+			Spec: infrav1.KubevirtMachineSpec{
+				VirtualMachineTemplate: validationVMTemplate(),
+				CloudInit: &infrav1.CloudInitSpec{
+					DataSource:           infrav1.CloudInitDataSourceNoCloud,
+					NetworkDataSecretRef: &corev1.LocalObjectReference{},
+				},
+			},
+		}
+		err := k8sclient.Create(ctx, machine)
+		Expect(k8serrors.IsInvalid(err)).To(BeTrue(), "expected API validation rejection, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("networkDataSecretRef.name must not be empty"))
+
+		machine.Spec.CloudInit.NetworkDataSecretRef.Name = "network-data"
+		machine.Spec.CloudInit.NetworkData = ptr.To("version: 2")
+		err = k8sclient.Create(ctx, machine)
+		Expect(k8serrors.IsInvalid(err)).To(BeTrue(), "expected API validation rejection, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("networkData and networkDataSecretRef are mutually exclusive"))
+
+		By("requiring an explicit data source as soon as network data is set")
+		for _, cloudInit := range []*infrav1.CloudInitSpec{
+			{NetworkData: ptr.To("version: 2")},
+			{NetworkDataSecretRef: &corev1.LocalObjectReference{Name: "network-data"}},
+		} {
+			machine.Spec.CloudInit = cloudInit
+			err = k8sclient.Create(ctx, machine)
+			Expect(k8serrors.IsInvalid(err)).To(BeTrue(), "expected API validation rejection, got %v", err)
+			Expect(err.Error()).To(ContainSubstring("dataSource must be set explicitly"))
 		}
 
-		Expect(os.WriteFile(manifestsFile, stdout, 0644)).To(Succeed())
+		By("limiting the size of inline network data")
+		machine.Spec.CloudInit = &infrav1.CloudInitSpec{
+			DataSource:  infrav1.CloudInitDataSourceNoCloud,
+			NetworkData: ptr.To("version: 2\n# " + strings.Repeat("x", 16384)),
+		}
+		err = k8sclient.Create(ctx, machine)
+		Expect(k8serrors.IsInvalid(err)).To(BeTrue(), "expected API validation rejection, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("networkData"))
 
-		By("posting cluster manifests example template")
-		cmd = exec.Command(KubectlPath, "apply", "-f", manifestsFile)
-		RunCmd(cmd)
+		By("rejecting inline network data that is not well formed for its data source")
+		machine.Spec.CloudInit = &infrav1.CloudInitSpec{
+			DataSource:  infrav1.CloudInitDataSourceConfigDrive,
+			NetworkData: ptr.To("version: 2"),
+		}
+		err = k8sclient.Create(ctx, machine)
+		Expect(k8serrors.IsForbidden(err)).To(BeTrue(), "expected webhook rejection, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("must be a JSON object in the OpenStack network_data.json format"))
 
-		By("Waiting for control plane")
-		waitForControlPlane(ctx)
-
-		By("Waiting on kubevirt machines to bootstrap")
-		waitForBootstrappedMachines(ctx)
-
-		By("Waiting on kubevirt machines to be ready")
-		waitForMachineReadiness(ctx, 2, 0)
-
-		By("Waiting for getting access to the tenant cluster")
-		waitForTenantAccess(ctx, 2)
-
-		By("posting calico CNI manifests to the guest cluster and waiting for network")
-		installCalicoCNI()
-
-		By("Waiting for node readiness")
-		waitForNodeReadiness(ctx)
-
-		By("waiting all tenant Pods to be Ready")
-		waitForTenantPods(ctx)
+		template := &infrav1.KubevirtMachineTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "cloud-init-validation", Namespace: namespace},
+			Spec: infrav1.KubevirtMachineTemplateSpec{
+				Template: infrav1.KubevirtMachineTemplateResource{
+					Spec: infrav1.KubevirtMachineSpec{
+						VirtualMachineTemplate: validationVMTemplate(),
+						CloudInit: &infrav1.CloudInitSpec{
+							DataSource:  infrav1.CloudInitDataSourceNoCloud,
+							NetworkData: ptr.To("- not\n- a mapping\n"),
+						},
+					},
+				},
+			},
+		}
+		err = k8sclient.Create(ctx, template)
+		Expect(k8serrors.IsForbidden(err)).To(BeTrue(), "expected webhook rejection, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("must be a YAML mapping in the cloud-init network configuration format"))
 	})
+
+	DescribeTable("validates cloud-init immutability through the API", Label("apiValidation"),
+		func(ctx context.Context, initial *infrav1.CloudInitSpec, updated *infrav1.CloudInitSpec, rejected bool) {
+			machine := &infrav1.KubevirtMachine{
+				ObjectMeta: metav1.ObjectMeta{Name: "cloud-init-validation", Namespace: namespace},
+				Spec: infrav1.KubevirtMachineSpec{
+					VirtualMachineTemplate: validationVMTemplate(),
+					CloudInit:              initial.DeepCopy(),
+				},
+			}
+			Expect(k8sclient.Create(ctx, machine)).To(Succeed())
+			original := machine.DeepCopy()
+			machine.Spec.CloudInit = updated.DeepCopy()
+			machine.Spec.ProviderID = ptr.To("kubevirt://updated")
+			machine.Labels = map[string]string{"test": "updated"}
+			err := k8sclient.Update(ctx, machine)
+			if rejected {
+				Expect(k8serrors.IsInvalid(err)).To(BeTrue(), "expected immutability rejection, got %v", err)
+				Expect(err.Error()).To(ContainSubstring("CloudInit"))
+			} else {
+				Expect(err).ToNot(HaveOccurred())
+			}
+			persisted := &infrav1.KubevirtMachine{}
+			Expect(k8sclient.Get(ctx, client.ObjectKeyFromObject(machine), persisted)).To(Succeed())
+			if rejected {
+				Expect(persisted.Spec).To(Equal(original.Spec))
+			} else {
+				Expect(persisted.Spec).To(Equal(machine.Spec))
+				Expect(persisted.Labels).To(HaveKeyWithValue("test", "updated"))
+			}
+		},
+		Entry("rejects adding cloudInit", nil,
+			&infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceNoCloud}, true),
+		Entry("rejects removing cloudInit",
+			&infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceNoCloud}, nil, true),
+		Entry("rejects changing cloudInit",
+			&infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceConfigDrive},
+			&infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceNoCloud}, true),
+		Entry("allows unrelated updates without cloudInit", nil, nil, false),
+		Entry("allows unrelated updates with cloudInit",
+			&infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceNoCloud},
+			&infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceNoCloud}, false),
+	)
+
+	It("allows topology dry-run cloud-init template changes but rejects persisted changes", Label("apiValidation"), func(ctx context.Context) {
+		template := &infrav1.KubevirtMachineTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "cloud-init-template-validation", Namespace: namespace},
+			Spec: infrav1.KubevirtMachineTemplateSpec{
+				Template: infrav1.KubevirtMachineTemplateResource{
+					Spec: infrav1.KubevirtMachineSpec{
+						VirtualMachineTemplate: validationVMTemplate(),
+						CloudInit:              &infrav1.CloudInitSpec{DataSource: infrav1.CloudInitDataSourceConfigDrive},
+					},
+				},
+			},
+		}
+		Expect(k8sclient.Create(ctx, template)).To(Succeed())
+		original := template.DeepCopy()
+		updated := template.DeepCopy()
+		updated.Spec.Template.Spec.CloudInit.DataSource = infrav1.CloudInitDataSourceNoCloud
+		updated.Spec.Template.Spec.CloudInit.NetworkData = ptr.To("version: 2")
+		Expect(k8sclient.Update(ctx, updated, client.DryRunAll)).To(Succeed())
+		Expect(k8sclient.Get(ctx, client.ObjectKeyFromObject(template), template)).To(Succeed())
+		Expect(template.Spec).To(Equal(original.Spec))
+		err := k8sclient.Update(ctx, updated)
+		Expect(k8serrors.IsForbidden(err)).To(BeTrue(), "expected webhook rejection, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("KubevirtMachineTemplateSpec is immutable"))
+	})
+
+	DescribeTable("creates a simple cluster with ephemeral VMs and cloud-init network data", Label("ephemeralVMs"),
+		func(ctx context.Context, dataSource infrav1.CloudInitDataSource) {
+			By("generating cluster manifests from example template")
+			cmd := exec.Command(ClusterctlPath, "generate", "cluster", "kvcluster",
+				"--target-namespace", namespace,
+				"--kubernetes-version", os.Getenv("TENANT_CLUSTER_KUBERNETES_VERSION"),
+				"--control-plane-machine-count=1",
+				"--worker-machine-count=1",
+				"--from", "templates/cluster-template.yaml")
+			stdout, stderr := RunCmd(cmd)
+			if len(stderr) > 0 {
+				GinkgoLogr.Info("Warning", "clusterctl's stderr", string(stderr))
+			}
+
+			By("configuring distinct bridged guest addresses and matching network data")
+			manifests, networkSecrets, networkDataByMAC, err := cloudInitNetworkDataManifests(stdout, namespace, dataSource)
+			Expect(err).ToNot(HaveOccurred())
+			for _, networkSecret := range networkSecrets {
+				Expect(k8sclient.Create(ctx, networkSecret)).To(Succeed())
+			}
+
+			Expect(os.WriteFile(manifestsFile, manifests, 0644)).To(Succeed())
+
+			By("posting cluster manifests example template")
+			cmd = exec.Command(KubectlPath, "apply", "-f", manifestsFile)
+			RunCmd(cmd)
+
+			By("Waiting for control plane")
+			waitForControlPlane(ctx)
+
+			By("Waiting on kubevirt machines to bootstrap")
+			waitForBootstrappedMachines(ctx)
+
+			By("checking every machine got a network data secret of its own")
+			vmList := &kubevirtv1.VirtualMachineList{}
+			Expect(k8sclient.List(ctx, vmList, client.InNamespace(namespace))).To(Succeed())
+			Expect(vmList.Items).To(HaveLen(2))
+			seenMACs := map[string]bool{}
+			for i := range vmList.Items {
+				interfaces := vmList.Items[i].Spec.Template.Spec.Domain.Devices.Interfaces
+				Expect(interfaces).To(HaveLen(1))
+				Expect(networkDataByMAC).To(HaveKey(interfaces[0].MacAddress))
+				Expect(seenMACs).ToNot(HaveKey(interfaces[0].MacAddress))
+				seenMACs[interfaces[0].MacAddress] = true
+				var userDataRef, networkDataRef *corev1.LocalObjectReference
+				for _, volume := range vmList.Items[i].Spec.Template.Spec.Volumes {
+					if dataSource == infrav1.CloudInitDataSourceNoCloud && volume.CloudInitNoCloud != nil {
+						userDataRef = volume.CloudInitNoCloud.UserDataSecretRef
+						networkDataRef = volume.CloudInitNoCloud.NetworkDataSecretRef
+					}
+					if dataSource == infrav1.CloudInitDataSourceConfigDrive && volume.CloudInitConfigDrive != nil {
+						userDataRef = volume.CloudInitConfigDrive.UserDataSecretRef
+						networkDataRef = volume.CloudInitConfigDrive.NetworkDataSecretRef
+					}
+				}
+				Expect(userDataRef).ToNot(BeNil())
+				Expect(networkDataRef).ToNot(BeNil())
+				// The VM carries the name of its KubevirtMachine, and so does the network data secret.
+				Expect(networkDataRef.Name).To(Equal(vmList.Items[i].Name + "-networkdata"))
+				Expect(networkDataRef.Name).ToNot(Equal(userDataRef.Name))
+
+				userDataSecret := &corev1.Secret{}
+				Expect(k8sclient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: userDataRef.Name}, userDataSecret)).To(Succeed())
+				Expect(userDataSecret.Data).ToNot(HaveKey("networkdata"))
+
+				networkDataSecret := &corev1.Secret{}
+				Expect(k8sclient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: networkDataRef.Name}, networkDataSecret)).To(Succeed())
+				Expect(networkDataSecret.Data["networkdata"]).To(Equal([]byte(networkDataByMAC[interfaces[0].MacAddress])))
+				Expect(networkDataSecret.Immutable).To(HaveValue(BeTrue()))
+			}
+
+			By("checking the referenced network data secrets were labelled for clusterctl move")
+			for _, networkSecret := range networkSecrets {
+				source := &corev1.Secret{}
+				Expect(k8sclient.Get(ctx, client.ObjectKeyFromObject(networkSecret), source)).To(Succeed())
+				Expect(source.Labels).To(HaveKey("clusterctl.cluster.x-k8s.io/move"))
+			}
+
+			By("verifying every guest applied the supplied DNS server")
+			kvCluster := &infrav1.KubevirtCluster{}
+			Expect(k8sclient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "kvcluster"}, kvCluster)).To(Succeed())
+			Expect(kvCluster.Spec.SshKeys.DataSecretName).ToNot(BeNil())
+			sshSecret := &corev1.Secret{}
+			Expect(k8sclient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: *kvCluster.Spec.SshKeys.DataSecretName}, sshSecret)).To(Succeed())
+			Expect(sshSecret.Data["key"]).ToNot(BeEmpty())
+			identityFile := filepath.Join(tmpDir, "guest-ssh-key")
+			Expect(os.WriteFile(identityFile, sshSecret.Data["key"], 0600)).To(Succeed())
+			for _, vm := range vmList.Items {
+				Eventually(func(g Gomega) {
+					sshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					defer cancel()
+					cmd := exec.CommandContext(sshCtx, VirtctlPath, "ssh", "-n", namespace,
+						"--identity-file="+identityFile,
+						"--local-ssh-opts=-o StrictHostKeyChecking=no",
+						"--local-ssh-opts=-o UserKnownHostsFile=/dev/null",
+						"--local-ssh-opts=-o BatchMode=yes",
+						"--local-ssh-opts=-o ConnectTimeout=10",
+						"--command=resolvectl dns", "capk@vmi/"+vm.Name)
+					output, err := cmd.CombinedOutput()
+					g.Expect(err).ToNot(HaveOccurred(), "guest %s: %s", vm.Name, output)
+					g.Expect(string(output)).To(MatchRegexp(`(?:^|\s)`+regexp.QuoteMeta(cloudInitDNSServer)+`(?:\s|$)`),
+						"guest %s did not apply cloud-init DNS configuration", vm.Name)
+				}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+			}
+
+			By("Waiting on kubevirt machines to be ready")
+			waitForMachineReadiness(ctx, 2, 0)
+
+			By("Waiting for getting access to the tenant cluster")
+			waitForTenantAccess(ctx, 2)
+
+			By("posting calico CNI manifests to the guest cluster and waiting for network")
+			installCalicoCNI()
+
+			By("Waiting for node readiness")
+			waitForNodeReadiness(ctx)
+
+			By("waiting all tenant Pods to be Ready")
+			waitForTenantPods(ctx)
+		},
+		Entry("inline NoCloud", infrav1.CloudInitDataSourceNoCloud),
+		Entry("Secret-backed ConfigDrive", infrav1.CloudInitDataSourceConfigDrive),
+	)
 
 	It("should remediate a running VMI marked as being in a terminal state", Label("ephemeralVMs", "terminal"), func(ctx context.Context) {
 		By("generating cluster manifests from example template")
@@ -825,23 +1108,7 @@ var _ = Describe("CreateCluster", func() {
 	// 5. verify that tenant cluster control plane came up successfully
 	It("should create a simple tenant cluster on external infrastructure", Label("externallyManaged"), func(ctx context.Context) {
 		By("generating a secret with external infrastructure kubeconfig and namespace")
-		kubeconfig, err := os.ReadFile(os.Getenv("KUBECONFIG"))
-		Expect(err).ToNot(HaveOccurred())
-		// replace api server url with default server value, so it's routable from CAPK pod
-		kubeconfigStr := string(kubeconfig)
-		m := regexp.MustCompile("(?m:(.*?server:).*$)")
-		kubeconfigStr = m.ReplaceAllString(kubeconfigStr, "${1} https://kubernetes.default")
-		externalInfraSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      externalSecretName,
-				Namespace: externalSecretNamespace,
-			},
-			Data: map[string][]byte{
-				"namespace":  []byte(namespace),
-				"kubeconfig": []byte(kubeconfigStr),
-			},
-		}
-		Expect(k8sclient.Create(ctx, externalInfraSecret)).To(Succeed())
+		createExternalInfraSecret(ctx)
 
 		By("generating cluster manifests from example template")
 		cmd := exec.Command(ClusterctlPath, "generate", "cluster", "kvcluster",
@@ -869,6 +1136,223 @@ var _ = Describe("CreateCluster", func() {
 
 		By("waiting for control plane")
 		waitForControlPlane(ctx)
+	})
+
+	// The external remediation tests drive the MachineHealthCheck through a
+	// node condition owned by the tests (see faultConditionType), so they
+	// decide when a worker is unhealthy and when it has recovered.
+	Context("with external remediation", Label("remediation"), func() {
+		const (
+			clusterName = "kvcluster"
+
+			// bootWindow has to be short enough to let a test observe its
+			// expiry, and long enough for a test to pause the cluster while
+			// the retry is still pending.
+			bootWindow = 2 * time.Minute
+		)
+
+		// A paused Cluster is never deleted: if a spec fails while its cluster
+		// is paused, the cleanup of the enclosing container would time out and
+		// leak the VMs into the following specs. This runs before it.
+		AfterEach(func(ctx context.Context) {
+			cluster := &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: clusterName}}
+			patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"paused":false}}`))
+			if err := k8sclient.Patch(ctx, cluster, patch); err != nil && !k8serrors.IsNotFound(err) {
+				GinkgoLogr.Error(err, "failed to unpause the cluster")
+			}
+		})
+
+		It("should restart an unhealthy node in place and hold back while the cluster is paused", Label("persistentVMs"), func(ctx context.Context) {
+			createClusterFromTemplate("templates/cluster-template-persistent-storage.yaml")
+
+			By("Waiting for control plane")
+			waitForControlPlane(ctx)
+
+			By("Waiting on kubevirt machines to bootstrap")
+			waitForBootstrappedMachines(ctx)
+
+			By("Waiting on kubevirt machines to be ready")
+			waitForMachineReadiness(ctx, 2, 0)
+
+			By("Waiting for getting access to the tenant cluster")
+			tenant := waitForTenantAccess(ctx, 2)
+
+			By("posting calico CNI manifests to the guest cluster and waiting for network")
+			installCalicoCNI()
+
+			By("Waiting for node readiness")
+			waitForNodeReadiness(ctx)
+
+			By("Selecting a worker node and recording what has to survive the restart")
+			workerVMI := chooseWorkerVMI(ctx)
+			machine := getMachineForVMI(ctx, workerVMI)
+			identity := captureNodeIdentity(ctx, tenant, machine, workerVMI)
+			bootID := getTenantNode(ctx, tenant, workerVMI.Name).Status.NodeInfo.BootID
+
+			By("creating a MachineHealthCheck that remediates through a KubevirtRemediationTemplate")
+			postRemediationTemplate(ctx, namespace, 2, int32(bootWindow.Seconds()))
+			postRemediationMHC(ctx, namespace, clusterName)
+
+			By("reporting a fault on the worker node")
+			setNodeFault(ctx, tenant, workerVMI.Name, corev1.ConditionTrue)
+
+			By("Waiting for the first restart to be issued")
+			remediation := waitForRemediation(ctx, machine, 5*time.Minute, "first restart issued",
+				func(r *infrav1.KubevirtRemediation) bool {
+					return r.Status.RetryCount == 1 && r.Status.LastRemediated != nil
+				})
+
+			By("pausing the cluster while the retry is pending")
+			setClusterPaused(ctx, namespace, clusterName, true)
+
+			By("Waiting for the VMI to be recreated")
+			restartedVMI := waitForRestartedVMI(ctx, namespace, workerVMI.Name, workerVMI.UID)
+
+			By("Expecting no retry while paused, although the fault persists and the boot window expires")
+			windowEnd := remediation.Status.LastRemediated.Add(bootWindow)
+			Consistently(func(g Gomega) {
+				// A single failed request must not fail the spec: only what
+				// was actually read is asserted.
+				vmi := &kubevirtv1.VirtualMachineInstance{}
+				if err := k8sclient.Get(ctx, client.ObjectKeyFromObject(restartedVMI), vmi); err == nil || k8serrors.IsNotFound(err) {
+					g.Expect(err).ToNot(HaveOccurred(), "the VMI was deleted while the cluster is paused")
+					g.Expect(vmi.UID).To(Equal(restartedVMI.UID), "the VMI was restarted while the cluster is paused")
+				}
+
+				current, err := getRemediation(ctx, machine)
+				if err != nil {
+					return
+				}
+				g.Expect(current).ToNot(BeNil(), "the remediation request was removed while the cluster is paused")
+				g.Expect(current.Status.RetryCount).To(Equal(int32(1)))
+				g.Expect(current.Status.Phase).To(Equal(infrav1.PhaseWaiting))
+			}).WithTimeout(max(time.Until(windowEnd), 0) + time.Minute).
+				WithPolling(10 * time.Second).
+				Should(Succeed())
+
+			By("Waiting for the restarted node to become Ready")
+			waitForNodeReadyAfter(ctx, tenant, workerVMI.Name, restartedVMI.CreationTimestamp)
+
+			By("clearing the fault: the node recovered while the cluster was paused")
+			setNodeFault(ctx, tenant, workerVMI.Name, corev1.ConditionFalse)
+
+			// The MachineHealthCheck controller reconciles an object at most
+			// once every 15 seconds, and needs two passes after the unpause:
+			// one to lift its own pause, one to re-evaluate the Machine. The
+			// node update above costs it a pass as well; let that one go by
+			// now, so the verdict arrives some 15 seconds after the unpause
+			// rather than 30, with the remediation controller holding back
+			// for 60.
+			time.Sleep(20 * time.Second)
+
+			By("resuming the cluster")
+			setClusterPaused(ctx, namespace, clusterName, false)
+
+			By("Expecting the MachineHealthCheck to remove the remediation request")
+			waitForRemoval(ctx, remediation, 600)
+
+			By("Expecting the ExternallyRemediated condition to be removed from the Machine")
+			Eventually(func(g Gomega) {
+				current := &clusterv1.Machine{}
+				g.Expect(k8sclient.Get(ctx, client.ObjectKeyFromObject(machine), current)).To(Succeed())
+				g.Expect(conditions.Has(current, clusterv1.MachineExternallyRemediatedCondition)).To(BeFalse())
+			}).WithTimeout(2 * time.Minute).
+				WithPolling(5 * time.Second).
+				Should(Succeed())
+
+			By("Expecting the recovered node not to be restarted again")
+			Expect(getVmiByName(ctx, k8sclient, workerVMI.Name, namespace).UID).To(Equal(restartedVMI.UID))
+
+			By("Expecting the node to be restarted in place: same Machine, VM, disks and Node")
+			expectNodeIdentityPreserved(ctx, tenant, machine, restartedVMI, identity)
+			waitForNodeReadyAfter(ctx, tenant, workerVMI.Name, restartedVMI.CreationTimestamp)
+			Expect(getTenantNode(ctx, tenant, workerVMI.Name).Status.NodeInfo.BootID).ToNot(Equal(bootID), "the node did not reboot")
+		})
+
+		It("should replace the Machine once the restarts are exhausted, on external infrastructure", Label("persistentVMs", "externallyManaged"), func(ctx context.Context) {
+			By("generating a secret with external infrastructure kubeconfig and namespace")
+			createExternalInfraSecret(ctx)
+
+			createClusterFromTemplate("templates/cluster-template-persistent-storage.yaml", useExternalInfra)
+
+			By("Waiting for control plane")
+			waitForControlPlane(ctx)
+
+			By("Waiting on kubevirt machines to bootstrap")
+			waitForBootstrappedMachines(ctx)
+
+			By("Waiting on kubevirt machines to be ready")
+			waitForMachineReadiness(ctx, 2, 0)
+
+			By("Waiting for getting access to the tenant cluster")
+			tenant := waitForTenantAccess(ctx, 2)
+
+			workerVMI := chooseWorkerVMI(ctx)
+			machine := getMachineForVMI(ctx, workerVMI)
+
+			// The "external" infrastructure is this very cluster, so make sure
+			// the VM really is reached through the kubeconfig of the secret.
+			kubevirtMachine := &infrav1.KubevirtMachine{}
+			Expect(k8sclient.Get(ctx, client.ObjectKeyFromObject(workerVMI), kubevirtMachine)).To(Succeed())
+			Expect(kubevirtMachine.Spec.InfraClusterSecretRef).ToNot(BeNil())
+			Expect(kubevirtMachine.Spec.InfraClusterSecretRef.Name).To(Equal(externalSecretName))
+
+			By("creating a MachineHealthCheck that remediates through a KubevirtRemediationTemplate")
+			postRemediationTemplate(ctx, namespace, 1, 60)
+			postRemediationMHC(ctx, namespace, clusterName)
+
+			By("reporting a fault that a restart does not fix")
+			setNodeFault(ctx, tenant, workerVMI.Name, corev1.ConditionTrue)
+
+			By("Expecting the remediation to give up after the only allowed restart")
+			remediation, restarted := waitForExhaustedRemediation(ctx, machine, workerVMI)
+			Expect(remediation.Status.RetryCount).To(Equal(int32(1)))
+			Expect(restarted).To(BeTrue(), "the VMI was not restarted through the external infrastructure")
+
+			By("Expecting the Machine to be replaced")
+			waitForMachineReplacement(ctx, machine)
+
+			By("Waiting on the new kubevirt machine to be ready")
+			waitForMachineReadiness(ctx, 2, 0)
+		})
+
+		It("should replace a Machine without persistent storage right away", Label("ephemeralVMs"), func(ctx context.Context) {
+			createClusterFromTemplate("templates/cluster-template.yaml")
+
+			By("Waiting for control plane")
+			waitForControlPlane(ctx)
+
+			By("Waiting on kubevirt machines to bootstrap")
+			waitForBootstrappedMachines(ctx)
+
+			By("Waiting on kubevirt machines to be ready")
+			waitForMachineReadiness(ctx, 2, 0)
+
+			By("Waiting for getting access to the tenant cluster")
+			tenant := waitForTenantAccess(ctx, 2)
+
+			workerVMI := chooseWorkerVMI(ctx)
+			machine := getMachineForVMI(ctx, workerVMI)
+
+			By("creating a MachineHealthCheck that remediates through a KubevirtRemediationTemplate")
+			postRemediationTemplate(ctx, namespace, 2, 60)
+			postRemediationMHC(ctx, namespace, clusterName)
+
+			By("reporting a fault on the worker node")
+			setNodeFault(ctx, tenant, workerVMI.Name, corev1.ConditionTrue)
+
+			By("Expecting the remediation to give up without restarting: the node boots from a containerDisk")
+			remediation := waitForRemediation(ctx, machine, 5*time.Minute, "failed",
+				func(r *infrav1.KubevirtRemediation) bool { return r.Status.Phase == infrav1.PhaseFailed })
+			Expect(remediation.Status.RetryCount).To(BeZero())
+			Expect(remediation.Status.LastRemediated).To(BeNil())
+
+			By("Expecting the Machine to be replaced")
+			waitForMachineReplacement(ctx, machine)
+
+			By("Waiting on the new kubevirt machine to be ready")
+			waitForMachineReadiness(ctx, 2, 0)
+		})
 	})
 })
 
